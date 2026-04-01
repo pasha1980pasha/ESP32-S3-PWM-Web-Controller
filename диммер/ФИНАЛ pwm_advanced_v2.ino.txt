@@ -1,0 +1,368 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+
+// Wi-Fi настройки
+const char* ssid = "GalaxyM";
+const char* password = "www111www";
+
+WebServer server(80);
+
+// Параметры ШИМ
+const int PWM_PIN = 15;
+const int PWM_CHANNEL = 0;
+int pwmFreq = 1000;        // Гц
+int pwmDutyPercent = 50;   // %
+int pwmResolution = 8;     // бит (8, 10, 12)
+bool pwmInitialized = false;
+
+void updatePWM() {
+  if (!pwmInitialized) {
+    // Первоначальная инициализация
+    ledcSetup(PWM_CHANNEL, pwmFreq, pwmResolution);
+    ledcAttachPin(PWM_PIN, PWM_CHANNEL);
+    pwmInitialized = true;
+  }
+  
+  // Только если изменилось разрешение - переинициализируем
+  static int lastResolution = pwmResolution;
+  if (pwmResolution != lastResolution) {
+    ledcSetup(PWM_CHANNEL, pwmFreq, pwmResolution);
+    lastResolution = pwmResolution;
+  }
+  
+  // Всегда обновляем скважность
+  int maxVal = (1 << pwmResolution) - 1;
+  int duty = (pwmDutyPercent * maxVal) / 100;
+  ledcWrite(PWM_CHANNEL, duty);
+  
+  // Частоту обновляем только если она изменилась
+  static int lastFreq = pwmFreq;
+  if (pwmFreq != lastFreq) {
+    if (pwmFreq == 0) {
+      // Если частота 0 - отключаем ШИМ (постоянный LOW)
+      ledcWrite(PWM_CHANNEL, 0);
+    } else {
+      ledcWriteTone(PWM_CHANNEL, pwmFreq);
+    }
+    lastFreq = pwmFreq;
+  }
+  
+  Serial.printf("PWM: %d Hz, %d%%, %d bit\n", pwmFreq, pwmDutyPercent, pwmResolution);
+}
+
+String buildWebPage() {
+  String resChecked8 = (pwmResolution == 8) ? "checked" : "";
+  String resChecked10 = (pwmResolution == 10) ? "checked" : "";
+  String resChecked12 = (pwmResolution == 12) ? "checked" : "";
+
+  String html = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ESP32-S3 PWM Control</title>
+  <style>
+    body { font-family: Arial, padding: 15px; background: #f5f5f5; }
+    h2 { color: #333; }
+    label { display: block; margin: 12px 0 4px; font-weight: bold; }
+    input[type="range"] { width: 100%; margin: 5px 0; }
+    input[type="number"] { width: 80px; padding: 4px; margin-left: 10px; }
+    .control-group { display: flex; align-items: center; margin: 10px 0; }
+    .radio-group { margin: 8px 0; }
+    .radio-group label { display: inline; margin-right: 15px; font-weight: normal; }
+    .info { background: #fff; padding: 10px; border-radius: 5px; margin: 15px 0; }
+    .value { color: #0066cc; font-weight: bold; }
+    .scale-group { background: white; padding: 15px; border-radius: 8px; margin: 10px 0; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+    .scale-title { font-size: 16px; font-weight: bold; margin-bottom: 10px; color: #333; }
+    .scale-description { font-size: 12px; color: #666; margin-top: 5px; }
+    .button-group { margin: 15px 0; }
+    .preset-btn { 
+      padding: 8px 12px; 
+      margin: 0 5px 5px 0; 
+      border: 1px solid #ddd; 
+      background: #f0f0f0; 
+      border-radius: 4px; 
+      cursor: pointer;
+    }
+    .preset-btn:hover { background: #e0e0e0; }
+    .preset-btn.active { background: #0066cc; color: white; }
+  </style>
+</head>
+<body>
+  <h2>ESP32-S3 PWM Регулятор</h2>
+  
+  <div class="info">
+    <div>Пин: <b>GPIO15</b></div>
+    <div>Разрешение: <span id="resVal" class="value">)rawliteral" + String(pwmResolution) + R"rawliteral(</span> бит</div>
+    <div>Текущая частота: <span id="freqVal" class="value">)rawliteral" + String(pwmFreq) + R"rawliteral(</span> Гц</div>
+    <div>Текущая скважность: <span id="dutyVal" class="value">)rawliteral" + String(pwmDutyPercent) + R"rawliteral(</span>%</div>
+  </div>
+
+  <!-- Пресеты частоты -->
+  <div class="scale-group">
+    <div class="scale-title">Быстрые пресеты частоты</div>
+    <div class="button-group">
+      <button class="preset-btn" onclick="setFreqPreset(0)">Выкл (0 Гц)</button>
+      <button class="preset-btn" onclick="setFreqPreset(1)">1 Гц</button>
+      <button class="preset-btn" onclick="setFreqPreset(10)">10 Гц</button>
+      <button class="preset-btn" onclick="setFreqPreset(100)">100 Гц</button>
+      <button class="preset-btn" onclick="setFreqPreset(500)">500 Гц</button>
+      <button class="preset-btn" onclick="setFreqPreset(1000)">1 кГц</button>
+      <button class="preset-btn" onclick="setFreqPreset(5000)">5 кГц</button>
+      <button class="preset-btn" onclick="setFreqPreset(10000)">10 кГц</button>
+      <button class="preset-btn" onclick="setFreqPreset(20000)">20 кГц</button>
+    </div>
+  </div>
+
+  <!-- Основная регулировка частоты -->
+  <div class="scale-group">
+    <div class="scale-title">Основная регулировка частоты (0-20 кГц)</div>
+    <div class="control-group">
+      <input type="range" id="freqMain" min="0" max="20000" step="1" value=")rawliteral" + String(pwmFreq) + R"rawliteral(" oninput="setFreq(this.value, 'main')">
+      <input type="number" id="freqInput" min="0" max="20000" step="1" value=")rawliteral" + String(pwmFreq) + R"rawliteral(" oninput="setFreq(this.value, 'input')">
+    </div>
+  </div>
+
+  <!-- Тонкая регулировка частоты -->
+  <div class="scale-group">
+    <div class="scale-title">Тонкая регулировка частоты (±100 Гц)</div>
+    <div class="control-group">
+      <input type="range" id="freqFine" min="-100" max="100" step="1" value="0" oninput="setFreqFine(this.value)">
+      <input type="number" id="freqFineInput" min="-100" max="100" step="1" value="0" oninput="setFreqFine(this.value)" style="width: 70px;">
+      <span style="margin-left: 10px;">Коррекция: <span id="freqFineVal">0</span> Гц</span>
+    </div>
+    <div class="scale-description">Корректирует основную частоту в диапазоне ±100 Гц</div>
+  </div>
+
+  <!-- Пресеты скважности -->
+  <div class="scale-group">
+    <div class="scale-title">Быстрые пресеты скважности</div>
+    <div class="button-group">
+      <button class="preset-btn" onclick="setDutyPreset(0)">0%</button>
+      <button class="preset-btn" onclick="setDutyPreset(25)">25%</button>
+      <button class="preset-btn" onclick="setDutyPreset(50)">50%</button>
+      <button class="preset-btn" onclick="setDutyPreset(75)">75%</button>
+      <button class="preset-btn" onclick="setDutyPreset(100)">100%</button>
+      <button class="preset-btn" onclick="setDutyPreset(10)">10%</button>
+      <button class="preset-btn" onclick="setDutyPreset(90)">90%</button>
+    </div>
+  </div>
+
+  <!-- Основная регулировка скважности -->
+  <div class="scale-group">
+    <div class="scale-title">Основная регулировка скважности (0-100%)</div>
+    <div class="control-group">
+      <input type="range" id="dutyMain" min="0" max="100" value=")rawliteral" + String(pwmDutyPercent) + R"rawliteral(" oninput="setDuty(this.value, 'main')">
+      <input type="number" id="dutyInput" min="0" max="100" value=")rawliteral" + String(pwmDutyPercent) + R"rawliteral(" oninput="setDuty(this.value, 'input')">
+    </div>
+  </div>
+
+  <!-- Тонкая регулировка скважности -->
+  <div class="scale-group">
+    <div class="scale-title">Тонкая регулировка скважности (±10%)</div>
+    <div class="control-group">
+      <input type="range" id="dutyFine" min="-10" max="10" step="0.1" value="0" oninput="setDutyFine(this.value)">
+      <input type="number" id="dutyFineInput" min="-10" max="10" step="0.1" value="0" oninput="setDutyFine(this.value)" style="width: 70px;">
+      <span style="margin-left: 10px;">Коррекция: <span id="dutyFineVal">0</span>%</span>
+    </div>
+    <div class="scale-description">Корректирует основную скважность в диапазоне ±10%</div>
+  </div>
+
+  <!-- Битность -->
+  <div class="scale-group">
+    <label>Разрешение (битность)</label>
+    <div class="radio-group">
+      <label><input type="radio" name="res" value="8" )rawliteral" + resChecked8 + R"rawliteral(" onchange="setRes(8)"> 8 бит (0–255)</label>
+      <label><input type="radio" name="res" value="10" )rawliteral" + resChecked10 + R"rawliteral(" onchange="setRes(10)"> 10 бит (0–1023)</label>
+      <label><input type="radio" name="res" value="12" )rawliteral" + resChecked12 + R"rawliteral(" onchange="setRes(12)"> 12 бит (0–4095)</label>
+    </div>
+  </div>
+
+  <script>
+    let freqDebounceTimer;
+    let dutyDebounceTimer;
+    let baseFreq = )rawliteral" + String(pwmFreq) + R"rawliteral(;
+    let baseDuty = )rawliteral" + String(pwmDutyPercent) + R"rawliteral(;
+    let freqFineCorrection = 0;
+    let dutyFineCorrection = 0;
+
+    function updateDisplay() {
+      document.getElementById('freqVal').textContent = baseFreq + freqFineCorrection;
+      document.getElementById('dutyVal').textContent = Math.max(0, Math.min(100, baseDuty + dutyFineCorrection)).toFixed(1);
+    }
+
+    function setFreqPreset(value) {
+      baseFreq = value;
+      freqFineCorrection = 0;
+      document.getElementById('freqFine').value = 0;
+      document.getElementById('freqFineInput').value = 0;
+      document.getElementById('freqFineVal').textContent = 0;
+      document.getElementById('freqMain').value = value;
+      document.getElementById('freqInput').value = value;
+      updateDisplay();
+      sendFreqUpdate();
+    }
+
+    function setFreq(value, source) {
+      let v = parseInt(value);
+      if (isNaN(v)) v = 1000;
+      if (v < 0) v = 0;
+      if (v > 20000) v = 20000;
+      
+      baseFreq = v;
+      if (source === 'main') {
+        document.getElementById('freqInput').value = v;
+      } else {
+        document.getElementById('freqMain').value = v;
+      }
+      updateDisplay();
+      
+      clearTimeout(freqDebounceTimer);
+      freqDebounceTimer = setTimeout(sendFreqUpdate, 300);
+    }
+
+    function setFreqFine(value) {
+      let v = parseFloat(value);
+      if (isNaN(v)) v = 0;
+      if (v < -100) v = -100;
+      if (v > 100) v = 100;
+      
+      freqFineCorrection = v;
+      document.getElementById('freqFineVal').textContent = v;
+      document.getElementById('freqFineInput').value = v;
+      updateDisplay();
+      
+      clearTimeout(freqDebounceTimer);
+      freqDebounceTimer = setTimeout(sendFreqUpdate, 300);
+    }
+
+    function setDutyPreset(value) {
+      baseDuty = value;
+      dutyFineCorrection = 0;
+      document.getElementById('dutyFine').value = 0;
+      document.getElementById('dutyFineInput').value = 0;
+      document.getElementById('dutyFineVal').textContent = 0;
+      document.getElementById('dutyMain').value = value;
+      document.getElementById('dutyInput').value = value;
+      updateDisplay();
+      sendDutyUpdate();
+    }
+
+    function setDuty(value, source) {
+      let v = parseInt(value);
+      if (isNaN(v)) v = 50;
+      if (v < 0) v = 0;
+      if (v > 100) v = 100;
+      
+      baseDuty = v;
+      if (source === 'main') {
+        document.getElementById('dutyInput').value = v;
+      } else {
+        document.getElementById('dutyMain').value = v;
+      }
+      updateDisplay();
+      
+      clearTimeout(dutyDebounceTimer);
+      dutyDebounceTimer = setTimeout(sendDutyUpdate, 300);
+    }
+
+    function setDutyFine(value) {
+      let v = parseFloat(value);
+      if (isNaN(v)) v = 0;
+      if (v < -10) v = -10;
+      if (v > 10) v = 10;
+      
+      dutyFineCorrection = v;
+      document.getElementById('dutyFineVal').textContent = v;
+      document.getElementById('dutyFineInput').value = v;
+      updateDisplay();
+      
+      clearTimeout(dutyDebounceTimer);
+      dutyDebounceTimer = setTimeout(sendDutyUpdate, 300);
+    }
+
+    function setRes(bits) {
+      document.getElementById('resVal').textContent = bits;
+      fetch('/set?res=' + bits);
+    }
+
+    function sendFreqUpdate() {
+      const totalFreq = baseFreq + freqFineCorrection;
+      fetch('/set?freq=' + Math.max(0, totalFreq));
+    }
+
+    function sendDutyUpdate() {
+      const totalDuty = Math.max(0, Math.min(100, baseDuty + dutyFineCorrection));
+      fetch('/set?duty=' + totalDuty.toFixed(1));
+    }
+
+    // Обработка Enter в полях ввода
+    document.addEventListener('DOMContentLoaded', function() {
+      const inputs = ['freqInput', 'freqFineInput', 'dutyInput', 'dutyFineInput'];
+      inputs.forEach(id => {
+        const input = document.getElementById(id);
+        if (input) {
+          input.addEventListener('keydown', function(e) {
+            if (e.key === 'Enter') {
+              if (id === 'freqInput') setFreq(this.value, 'input');
+              else if (id === 'freqFineInput') setFreqFine(this.value);
+              else if (id === 'dutyInput') setDuty(this.value, 'input');
+              else if (id === 'dutyFineInput') setDutyFine(this.value);
+            }
+          });
+        }
+      });
+    });
+  </script>
+</body>
+</html>
+)rawliteral";
+  return html;
+}
+
+void handleRoot() {
+  server.send(200, "text/html", buildWebPage());
+}
+
+void handleSet() {
+  if (server.hasArg("freq")) {
+    pwmFreq = server.arg("freq").toInt();
+    if (pwmFreq < 0) pwmFreq = 0;
+    if (pwmFreq > 20000) pwmFreq = 20000;
+  }
+  if (server.hasArg("duty")) {
+    pwmDutyPercent = server.arg("duty").toFloat();
+    if (pwmDutyPercent < 0) pwmDutyPercent = 0;
+    if (pwmDutyPercent > 100) pwmDutyPercent = 100;
+  }
+  if (server.hasArg("res")) {
+    int newRes = server.arg("res").toInt();
+    if (newRes == 8 || newRes == 10 || newRes == 12) {
+      pwmResolution = newRes;
+    }
+  }
+  updatePWM();
+  server.send(200, "text/plain", "OK");
+}
+
+void setup() {
+  Serial.begin(115200);
+  WiFi.softAP(ssid, password);
+  WiFi.softAPConfig(IPAddress(10, 0, 0, 1), IPAddress(10, 0, 0, 1), IPAddress(255, 255, 255, 0));
+  pinMode(PWM_PIN, OUTPUT);
+  
+  // Инициализация ШИМ
+  updatePWM();
+  
+  server.on("/", handleRoot);
+  server.on("/set", handleSet);
+  server.begin();
+  Serial.println("Готово. Подключайтесь к GalaxyM (пароль: www111www)");
+  Serial.println("Веб: http://10.0.0.1");
+}
+
+void loop() {
+  server.handleClient();
+}
